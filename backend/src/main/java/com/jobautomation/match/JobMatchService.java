@@ -5,12 +5,16 @@ import com.jobautomation.job.JobPosting;
 import com.jobautomation.job.JobPostingRepository;
 import com.jobautomation.resume.ResumeProfile;
 import com.jobautomation.resume.ResumeRepository;
+import com.jobautomation.resume.ResumeService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -24,16 +28,25 @@ import java.util.stream.Collectors;
  * v3 weights renormalized over the remaining four components:
  *   semantic .40/.90 = .44, skill .25/.90 = .28, exp .15/.90 = .17, domain .10/.90 = .11
  *
- * Semantic similarity uses pgvector: JD embeddings (all-MiniLM-L6-v2, 384-dim,
- * L2-normalized, produced by ai-service /api/embed-batch) are stored in
- * job_postings.embedding and compared with the resume embedding via the
- * cosine-distance operator (<=>). Raw similarities are min-max normalized
- * across the run, exactly like v3 Fix #1.
+ * How pgvector is used (two-stage retrieval):
+ *   1. ANN top-K retrieval: resume embedding vs job_postings.embedding via the
+ *      cosine operator (<=>) with ORDER BY ... LIMIT, backed by the partial
+ *      HNSW index from V8. Only active, unapplied, unclosed JDs with usable
+ *      descriptions are eligible.
+ *   2. Weighted re-rank of just those candidates (skill + experience + domain).
+ *      Semantic scores are calibrated against fixed floor/ceil anchors, NOT
+ *      min-maxed per run, so a job's score does not move because other jobs
+ *      were scraped. Raw cosine is persisted alongside for auditing.
+ *
+ * Canonical dedupe: the same company+title across boards shares dedupe_key.
+ * The representative (longest description) is scored once and the component
+ * scores are propagated to its source rows, so the top-N is not diluted.
  */
 @Service
 public class JobMatchService {
     private static final Logger log = LoggerFactory.getLogger(JobMatchService.class);
 
+    private static final String MATCHER_VERSION = "v4-pgvector";
     private static final double W_SEMANTIC = 0.44;
     private static final double W_SKILL = 0.28;
     private static final double W_EXP = 0.17;
@@ -50,12 +63,13 @@ public class JobMatchService {
             "Spring MVC", "Spring Cloud", "JDBC", "AWS", "Azure", "Docker", "Jenkins",
             "CI/CD", "Git", "Maven", "Gradle", "Debugging", "Root Cause Analysis",
             "Performance Optimization", "Postman", "API Testing", "SOLID",
-            "Design Patterns", "Data Structures", "Algorithms", "Scrum");
+            "Design Patterns", "Data Structures", "Algorithms", "Scrum", "Oracle");
     private static final List<String> SUPPORTING_SKILLS = List.of(
             "MongoDB", "Redis", "NoSQL", "Elasticsearch", "Kafka", "RabbitMQ", "gRPC",
-            "GraphQL", "WebSocket", "Python", "JavaScript", "Node.js", "React",
+            "GraphQL", "WebSocket", "Python", "JavaScript", "Node.js", "Express", "MERN",
+            "React",
             "Angular", "GCP", "Kubernetes", "Lambda", "EC2", "S3", "RDS", "Jira",
-            "TDD", "JUnit", "Mockito", "Multithreading", "System Design",
+            "TDD", "JUnit", "Mockito", "Unit Testing", "Multithreading", "System Design",
             "Code Review", "Terraform", "GitHub Actions", "Log Analysis",
             "pgvector", "Apache Tika", "Ollama", "LLM Integration", "Semantic Search",
             "Vector Embeddings", "sentence-transformers", "Prompt Engineering",
@@ -93,75 +107,37 @@ public class JobMatchService {
             Pattern.compile("at\\s+least\\s+(\\d+)\\s*(?:years?|yrs?)", Pattern.CASE_INSENSITIVE),
             Pattern.compile("(\\d+)\\s*(?:years?|yrs?)\\s*(?:of\\s+)?(?:experience|exp)", Pattern.CASE_INSENSITIVE));
 
-    /** Canonical latest profile — source of truth unless a resume is explicitly chosen. */
-    private static final String DEFAULT_RESUME_TEXT = """
-            Software Engineer with 2.5+ years of experience building and maintaining
-            enterprise Java backend applications in the Capital Markets domain. Skilled in
-            Java, Spring Boot, Microservices, REST APIs, SQL, debugging, root cause
-            analysis, and performance optimization across Agile release cycles.
-            Experienced with AWS, Azure, Docker, Jenkins, PostgreSQL, and backend
-            engineering practices including SOLID principles and design patterns. Extends
-            this into applied AI engineering — architected a production-style LLM platform
-            using Spring Boot, FastAPI, Ollama, pgvector, and sentence-transformers,
-            implementing semantic matching over vector embeddings that cut manual
-            screening effort by 95%. Seeking Java Backend / Software Engineer roles
-            focused on scalable backend, distributed systems, and AI-integrated services.
-
-            Experience:
-            - Develop and maintain enterprise Java-based backend applications for
-              Société Générale's Capital Markets platform using TCS BaNCS.
-            - Investigated and resolved 80+ UAT and production-impacting application issues
-              through Java debugging, SQL-based data analysis, application log analysis,
-              and detailed root cause analysis.
-            - Implemented 20+ client-driven change requests and backend product
-              enhancements across multiple release cycles, translating functional
-              requirements into reliable application changes.
-            - Collaborated with business users, QA teams, and client stakeholders in
-              Agile delivery environments to analyze requirements, validate solutions,
-              and improve release quality.
-            - Supported 10+ UAT and production release cycles, performing API validation
-              with Postman, troubleshooting release blockers, and contributing to
-              application stability.
-            - Participated in code reviews, defect triaging, and technical solution
-              discussions to maintain code quality and reliable backend functionality.
-            - Improved application performance by identifying inefficient processing
-              paths and implementing optimizations during issue resolution and feature
-              enhancements.
-            - Built backend applications using Java, Spring Boot, Hibernate, Spring Security,
-              REST APIs; cloud solutions on AWS and Azure; CI/CD with Jenkins.
-            - Developed backend features for catalogue management at Blinkit.
-            - Built AI-powered Job Search Automation using Spring Boot, Python, PostgreSQL,
-              pgvector, Ollama; implemented semantic job matching with vector embeddings.
-            - Built full-stack product review platform with Spring Boot, Angular, JWT,
-              Spring Security, Hibernate, MySQL.
-
-            Skills:
-            Java, Spring Boot, Spring MVC, Spring Security, Microservices, REST APIs, JWT,
-            Hibernate, JPA, SQL, PostgreSQL, MySQL, MongoDB, AWS, Azure, Docker, CI/CD,
-            Jenkins, Git, Maven, LLM Integration, Ollama, Semantic Search, Vector
-            Embeddings, sentence-transformers, pgvector, Prompt Engineering, FastAPI,
-            Apache Tika, Web Scraping, SOLID Principles, Design Patterns, Data Structures
-            & Algorithms, Code Review, Debugging, Root Cause Analysis, Performance
-            Optimization, Python, JavaScript, React, Angular, Agile, Scrum, JIRA, API
-            Testing, Postman, Log Analysis.""";
-    private static final double DEFAULT_YOE = 2.5;
-
     private final JobPostingRepository jobPostingRepository;
     private final JobMatchRepository jobMatchRepository;
     private final ResumeRepository resumeRepository;
+    private final ResumeService resumeService;
     private final AiServiceClient aiServiceClient;
     private final JdbcTemplate jdbcTemplate;
+
+    /** ANN retrieval budget: re-rank at most this many nearest candidates. */
+    private final int candidateLimit;
+    /** Fixed cosine anchors for a stable 0-1 semantic scale (MiniLM-tuned). */
+    private final double semanticFloor;
+    private final double semanticCeil;
 
     public JobMatchService(JobPostingRepository jobPostingRepository,
                            JobMatchRepository jobMatchRepository,
                            ResumeRepository resumeRepository,
+                           ResumeService resumeService,
                            AiServiceClient aiServiceClient,
-                           JdbcTemplate jdbcTemplate) {
+                           JdbcTemplate jdbcTemplate,
+                           @Value("${app.match.candidate-limit:1000}") int candidateLimit,
+                           @Value("${app.match.semantic-floor:0.25}") double semanticFloor,
+                           @Value("${app.match.semantic-ceil:0.75}") double semanticCeil) {
         this.jobPostingRepository = jobPostingRepository;
         this.jobMatchRepository = jobMatchRepository;
         this.resumeRepository = resumeRepository;
+        this.resumeService = resumeService;
         this.aiServiceClient = aiServiceClient;
         this.jdbcTemplate = jdbcTemplate;
+        this.candidateLimit = Math.max(50, candidateLimit);
+        this.semanticFloor = semanticFloor;
+        this.semanticCeil = semanticCeil;
     }
 
     // ------------------------------------------------------------------ run
@@ -170,60 +146,81 @@ public class JobMatchService {
     public Map<String, Object> runMatching(UUID resumeId) {
         Profile profile = resolveProfile(resumeId);
         Set<String> candidateSkills = extractSkills(profile.text());
-        log.info("[Match] Profile YOE={}, {} candidate skills from resume text", profile.yoe(), candidateSkills.size());
+        log.info("[Match] Profile id={} source={} YOE={}, {} candidate skills",
+                profile.resumeId(), profile.source(), profile.yoe(), candidateSkills.size());
 
         int embedded = backfillEmbeddings();
         List<Double> resumeVec = aiServiceClient.embedOne(profile.text());
         if (resumeVec.isEmpty()) {
             throw new IllegalStateException("ai-service embedding failed — is it running on port 8000?");
         }
-        Map<UUID, Double> rawSims = cosineSimilarities(resumeVec);
+
+        Map<UUID, Double> rawSims = retrieveCandidates(resumeVec);
         if (rawSims.isEmpty()) {
-            throw new IllegalStateException("No job embeddings available for similarity search");
+            throw new IllegalStateException("No eligible job embeddings available for retrieval");
         }
 
-        double min = rawSims.values().stream().mapToDouble(Double::doubleValue).min().orElse(0);
-        double max = rawSims.values().stream().mapToDouble(Double::doubleValue).max().orElse(1);
-        double span = (max - min) > 1e-9 ? (max - min) : 1.0;
-
-        List<JobPosting> jobs = jobPostingRepository.findAll().stream()
-                .filter(j -> Boolean.TRUE.equals(j.getIsActive()))
-                .filter(j -> j.getDescription() != null && j.getDescription().length() > 50)
+        List<JobPosting> candidates = jobPostingRepository.findAllById(rawSims.keySet()).stream()
+                .filter(JobMatchService::isScorable)
                 .toList();
 
+        Map<String, List<JobPosting>> groups = dedupeGroups(candidates);
+        String profileHash = sha256(profile.text());
+
         int scored = 0;
-        for (JobPosting job : jobs) {
-            Double raw = rawSims.get(job.getId());
-            if (raw == null) continue; // no embedding — skip
-            double semantic = (raw - min) / span;
-            String matchText = buildMatchText(job.getTitle(), job.getDescription());
+        int propagated = 0;
+        for (List<JobPosting> group : groups.values()) {
+            JobPosting representative = representative(group);
+            Double raw = rawSims.get(representative.getId());
+            if (raw == null) continue;
+
+            double semantic = calibrate(raw);
+            String matchText = buildMatchText(representative.getTitle(), representative.getDescription());
             Set<String> jdSkills = extractSkills(matchText);
             double skill = weightedJaccard(candidateSkills, jdSkills);
-            double[] yoeRange = extractYoeRange(job.getDescription());
-            double exp = experienceFit(profile.yoe(), job.getDescription(), job.getJobLevel());
-            double domain = domainFit(matchText, job.getCompanyIndustry());
+            double[] yoeRange = extractYoeRange(representative.getDescription());
+            double exp = experienceFit(profile.yoe(), representative.getDescription(), representative.getJobLevel());
+            double domain = domainFit(matchText, representative.getCompanyIndustry());
             double overall = Math.round((semantic * W_SEMANTIC + skill * W_SKILL
                     + exp * W_EXP + domain * W_DOMAIN) * 10000.0) / 100.0;
 
             Set<String> overlap = new TreeSet<>(candidateSkills);
             overlap.retainAll(jdSkills);
             List<String> reasons = buildReasons(semantic, skill, overlap, exp, yoeRange,
-                    job.getJobLevel(), domain, profile.yoe());
+                    representative.getJobLevel(), domain, profile.yoe());
+            String jdSkillsCsv = jdSkills.stream().sorted()
+                    .map(s -> SKILL_CANONICAL.getOrDefault(s, s))
+                    .collect(Collectors.joining(", "));
 
-            upsertMatch(resumeId, job.getId(), semantic, skill, exp, domain, overall, overlap, reasons);
-            scored++;
+            for (JobPosting member : group) {
+                upsertMatch(profile.resumeId(), member.getId(), semantic, raw, skill, exp,
+                        domain, overall, overlap, jdSkillsCsv, reasons, profileHash);
+                scored++;
+                if (!member.getId().equals(representative.getId())) propagated++;
+            }
         }
 
-        log.info("[Match] Scored {} jobs ({} embeddings backfilled this run)", scored, embedded);
+        log.info("[Match] Retrieved {} candidates, scored {} rows across {} canonical postings "
+                        + "({} duplicate sources propagated, {} embeddings backfilled)",
+                rawSims.size(), scored, groups.size(), propagated, embedded);
+
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("scoredJobs", scored);
+        summary.put("canonicalJobs", groups.size());
+        summary.put("duplicateSources", propagated);
+        summary.put("candidatesRetrieved", rawSims.size());
+        summary.put("candidateLimit", candidateLimit);
         summary.put("embeddingsBackfilled", embedded);
         summary.put("profileSource", profile.source());
+        summary.put("resumeId", profile.resumeId());
+        summary.put("profileHash", profileHash);
+        summary.put("matcherVersion", MATCHER_VERSION);
         summary.put("resumeSkills", candidateSkills.stream().sorted()
                 .map(s -> SKILL_CANONICAL.getOrDefault(s, s)).toList());
         summary.put("candidateYoe", profile.yoe());
         summary.put("weights", Map.of("semantic", W_SEMANTIC, "skill", W_SKILL,
                 "experience", W_EXP, "domain", W_DOMAIN));
+        summary.put("semanticCalibration", Map.of("floor", semanticFloor, "ceil", semanticCeil));
         return summary;
     }
 
@@ -250,6 +247,7 @@ public class JobMatchService {
                 match.put("score", m.getOverallScore());
                 match.put("label", scoreLabel(m.getOverallScore()));
                 match.put("semantic", pct(m.getSemanticScore()));
+                match.put("semanticRaw", pct(m.getSemanticRawScore()));
                 match.put("skill", pct(m.getSkillOverlapScore()));
                 match.put("exp", pct(m.getExperienceFitScore()));
                 match.put("domain", pct(m.getDomainScore()));
@@ -257,6 +255,7 @@ public class JobMatchService {
                         ? List.of() : List.of(m.getSkillOverlap().split(",\\s*")));
                 match.put("reasons", m.getMatchReason() == null || m.getMatchReason().isBlank()
                         ? List.of() : List.of(m.getMatchReason().split(" \\| ")));
+                match.put("matcherVersion", m.getMatcherVersion());
                 row.put("match", match);
             }
             rows.add(row);
@@ -279,23 +278,41 @@ public class JobMatchService {
 
     // ---------------------------------------------------------------- helpers
 
-    private record Profile(String text, double yoe, String source) {}
+    private record Profile(UUID resumeId, String text, double yoe, String source) {}
 
     /**
-     * Explicitly chosen resume wins; otherwise the canonical latest profile text
-     * (DEFAULT_RESUME_TEXT) is the source of truth — DB uploads may be stale,
-     * so they are never picked implicitly.
+     * Single source of truth: the resume_profiles row. An explicit resumeId
+     * wins; otherwise the most recent upload is used. There is deliberately no
+     * hardcoded fallback profile — if the DB has no resume, matching fails with
+     * an actionable error instead of silently scoring against stale text.
      */
     private Profile resolveProfile(UUID resumeId) {
+        ResumeProfile resume;
         if (resumeId != null) {
-            Optional<ResumeProfile> r = resumeRepository.findById(resumeId);
-            if (r.isPresent() && r.get().getRawText() != null && !r.get().getRawText().isBlank()) {
-                return new Profile(r.get().getRawText(),
-                        r.get().getExperienceYears() != null ? r.get().getExperienceYears() : DEFAULT_YOE,
-                        "resume:" + r.get().getFileName());
-            }
+            resume = resumeRepository.findById(resumeId)
+                    .orElseThrow(() -> new IllegalArgumentException("Resume not found with ID: " + resumeId));
+        } else {
+            resume = resumeService.getLatestResume().orElseThrow(() -> new IllegalStateException(
+                    "No resume profile stored. Upload one at /resume (POST /api/resume/upload) before matching."));
         }
-        return new Profile(DEFAULT_RESUME_TEXT, DEFAULT_YOE, "canonical-default");
+        String text = resumeService.buildMatchText(resume);
+        if (text == null || text.isBlank()) {
+            throw new IllegalStateException("Resume profile " + resume.getId() + " has no usable text");
+        }
+        double yoe = resume.getExperienceYears() != null
+                ? resume.getExperienceYears()
+                : inferYoe(text);
+        return new Profile(resume.getId(), text, yoe, "db:" + resume.getFileName());
+    }
+
+    private double inferYoe(String text) {
+        Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*\\+?\\s*(?:years?|yrs?)",
+                Pattern.CASE_INSENSITIVE).matcher(text);
+        if (m.find()) {
+            return Double.parseDouble(m.group(1));
+        }
+        log.warn("[Match] experience_years missing on resume and no YOE found in text; using 0.0");
+        return 0.0;
     }
 
     private static String buildMatchText(String title, String description) {
@@ -389,6 +406,51 @@ public class JobMatchService {
         return 0.45;
     }
 
+    /**
+     * Map raw cosine to a stable 0-1 scale using fixed anchors. Unlike per-run
+     * min-max, this keeps a posting's semantic score independent of what else
+     * happened to be scraped that day.
+     */
+    private double calibrate(double raw) {
+        if (semanticCeil <= semanticFloor) {
+            return Math.max(0.0, Math.min(1.0, raw));
+        }
+        double calibrated = (raw - semanticFloor) / (semanticCeil - semanticFloor);
+        return Math.max(0.0, Math.min(1.0, calibrated));
+    }
+
+    private static boolean isScorable(JobPosting j) {
+        return Boolean.TRUE.equals(j.getIsActive())
+                && !Boolean.TRUE.equals(j.getApplied())
+                && !Boolean.TRUE.equals(j.getClosed())
+                && j.getDescription() != null
+                && j.getDescription().length() > 50;
+    }
+
+    /** Group by canonical dedupe_key so each posting is scored once. */
+    private static Map<String, List<JobPosting>> dedupeGroups(List<JobPosting> jobs) {
+        Map<String, List<JobPosting>> groups = new LinkedHashMap<>();
+        for (JobPosting job : jobs) {
+            String key = job.getDedupeKey();
+            if (key == null || key.isBlank()) {
+                key = JobPosting.dedupeKeyOf(job.getCompanyName(), job.getTitle());
+            }
+            groups.computeIfAbsent(key, k -> new ArrayList<>()).add(job);
+        }
+        return groups;
+    }
+
+    /** Representative = longest description (most complete text to score). */
+    private static JobPosting representative(List<JobPosting> group) {
+        JobPosting best = group.get(0);
+        for (JobPosting job : group) {
+            int len = job.getDescription() == null ? 0 : job.getDescription().length();
+            int bestLen = best.getDescription() == null ? 0 : best.getDescription().length();
+            if (len > bestLen) best = job;
+        }
+        return best;
+    }
+
     private static String scoreLabel(Double score) {
         double s = score == null ? 0 : score;
         if (s >= 75) return "Excellent";
@@ -404,6 +466,16 @@ public class JobMatchService {
 
     private static String fmtYoe(double y) {
         return y == Math.rint(y) ? String.valueOf((int) y) : String.valueOf(y);
+    }
+
+    private static String sha256(String text) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(text.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest).substring(0, 32);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private List<String> buildReasons(double semantic, double skill, Set<String> overlap,
@@ -454,7 +526,9 @@ public class JobMatchService {
     private int backfillEmbeddings() {
         List<Map<String, Object>> missing = jdbcTemplate.queryForList(
                 "SELECT id, title, description FROM job_postings " +
-                "WHERE is_active IS DISTINCT FROM FALSE AND embedding IS NULL " +
+                "WHERE is_active = true " +
+                "AND COALESCE(applied, false) = false AND COALESCE(closed, false) = false " +
+                "AND embedding IS NULL " +
                 "AND description IS NOT NULL AND LENGTH(description) > 50");
         if (missing.isEmpty()) return 0;
         int done = 0;
@@ -480,12 +554,24 @@ public class JobMatchService {
         return done;
     }
 
-    /** Cosine similarity (embeddings are L2-normalized, so 1 - distance). */
-    private Map<UUID, Double> cosineSimilarities(List<Double> resumeVec) {
+    /**
+     * Stage 1: ANN top-K retrieval over the eligible pool. Uses the cosine
+     * distance operator with ORDER BY ... LIMIT (served by the HNSW partial
+     * index) and returns raw cosine similarity per job.
+     */
+    private Map<UUID, Double> retrieveCandidates(List<Double> resumeVec) {
         String vec = toVectorLiteral(resumeVec);
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "SELECT id, 1 - (embedding <=> CAST(? AS vector)) AS sim " +
-                "FROM job_postings WHERE embedding IS NOT NULL", vec);
+                "FROM job_postings " +
+                "WHERE embedding IS NOT NULL " +
+                "AND is_active = true " +
+                "AND COALESCE(applied, false) = false " +
+                "AND COALESCE(closed, false) = false " +
+                "AND description IS NOT NULL AND LENGTH(description) > 50 " +
+                "ORDER BY embedding <=> CAST(? AS vector) " +
+                "LIMIT ?",
+                vec, vec, candidateLimit);
         Map<UUID, Double> out = new HashMap<>(rows.size() * 2);
         for (Map<String, Object> r : rows) {
             Object id = r.get("id");
@@ -495,9 +581,10 @@ public class JobMatchService {
         return out;
     }
 
-    private void upsertMatch(UUID resumeId, UUID jobId, double semantic, double skill,
-                             double exp, double domain, double overall,
-                             Set<String> overlap, List<String> reasons) {
+    private void upsertMatch(UUID resumeId, UUID jobId, double semantic, double semanticRaw,
+                             double skill, double exp, double domain, double overall,
+                             Set<String> overlap, String jdSkillsCsv,
+                             List<String> reasons, String profileHash) {
         String overlapStr = overlap.stream().sorted()
                 .map(s -> SKILL_CANONICAL.getOrDefault(s, s))
                 .collect(Collectors.joining(", "));
@@ -508,12 +595,17 @@ public class JobMatchService {
         JobMatch m = existing.orElseGet(() -> JobMatch.builder()
                 .resumeId(resumeId).jobId(jobId).status("NEW").build());
         m.setSemanticScore(semantic);
+        m.setSemanticRawScore(semanticRaw);
         m.setSkillOverlapScore(skill);
         m.setExperienceFitScore(exp);
         m.setDomainScore(domain);
         m.setOverallScore(overall);
         m.setSkillOverlap(overlapStr);
+        m.setJdSkills(jdSkillsCsv);
         m.setMatchReason(reasonStr);
+        m.setMatcherVersion(MATCHER_VERSION);
+        m.setProfileHash(profileHash);
+        m.setScoredAt(java.time.LocalDateTime.now());
         jobMatchRepository.save(m);
     }
 }

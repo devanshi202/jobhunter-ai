@@ -903,6 +903,33 @@ a.profile-chip:hover {
 .tag-ai      { background: rgba(245, 158, 11, 0.13); border-color: rgba(245, 158, 11, 0.4); color: #fcd34d; }
 .tag-role    { background: rgba(118, 75, 162, 0.2); border-color: rgba(118, 75, 162, 0.45); color: #d8b4fe; }
 .tag-remote  { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.5); color: #6ee7b7; }
+.tag-applied { background: rgba(16, 185, 129, 0.22); border-color: rgba(16, 185, 129, 0.6); color: #a7f3d0; font-weight: 600; }
+.tag-closed { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; font-weight: 600; }
+.applied-toggle.applied-on { border-color: var(--success); color: #6ee7b7; }
+.delete-btn { border-color: var(--error); color: #fca5a5; }
+.delete-btn:hover { background: rgba(239, 68, 68, 0.15); }
+/* Skills demand panel */
+.skills-columns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.5rem;
+}
+@media (max-width: 960px) {
+    .skills-columns { grid-template-columns: 1fr; }
+}
+.skill-row {
+    display: grid;
+    grid-template-columns: 170px 1fr 86px;
+    gap: 0.6rem;
+    align-items: center;
+    padding: 0.22rem 0;
+    font-size: 0.85rem;
+}
+.skill-name { color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skill-bar { height: 7px; background: var(--surface-light); border-radius: 4px; overflow: hidden; }
+.skill-bar > div { height: 100%; background: var(--primary-gradient); border-radius: 4px; }
+.skill-bar.learn > div { background: linear-gradient(135deg, #f59e0b, #ef4444); }
+.skill-count { color: var(--text-muted); text-align: right; font-size: 0.78rem; }
 .tag-loc     { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.35); color: #6ee7b7; }
 
 .targeting-subtitle {

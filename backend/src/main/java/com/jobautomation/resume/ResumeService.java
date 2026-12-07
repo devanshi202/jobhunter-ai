@@ -263,6 +263,84 @@ public class ResumeService {
         return deserializeParsedData(profile.getParsedData());
     }
 
+    /**
+     * Canonical text used for matching/embedding. Built from the structured
+     * parsed_data (summary + experience bullets + projects + skills) instead of
+     * the raw upload, so contact details and PDF boilerplate don't dilute the
+     * semantic vector. Falls back to raw text when parsed data is unavailable.
+     */
+    public String buildMatchText(ResumeProfile profile) {
+        if (profile == null) {
+            return "";
+        }
+        ParsedResumeData parsed = null;
+        try {
+            parsed = getParsedData(profile);
+        } catch (Exception e) {
+            log.warn("[ResumeService] parsed_data unavailable for {}, using raw text", profile.getId());
+        }
+        if (parsed == null) {
+            return profile.getRawText() == null ? "" : profile.getRawText().trim();
+        }
+
+        StringBuilder sb = new StringBuilder();
+        if (parsed.summary() != null && !parsed.summary().isBlank()) {
+            sb.append(parsed.summary().trim()).append("\n\n");
+        }
+        if (parsed.currentRole() != null && !parsed.currentRole().isBlank()) {
+            sb.append("Current role: ").append(parsed.currentRole().trim()).append('\n');
+        }
+        if (parsed.experienceYears() != null) {
+            sb.append("Experience: ").append(parsed.experienceYears()).append(" years\n");
+        }
+
+        if (parsed.experience() != null && !parsed.experience().isEmpty()) {
+            sb.append("\nExperience:\n");
+            for (ParsedResumeData.Experience exp : parsed.experience()) {
+                sb.append("- ");
+                if (exp.role() != null) sb.append(exp.role().trim());
+                if (exp.company() != null) sb.append(" at ").append(exp.company().trim());
+                if (exp.duration() != null) sb.append(" (").append(exp.duration().trim()).append(')');
+                sb.append('\n');
+                if (exp.description() != null && !exp.description().isBlank()) {
+                    for (String bullet : exp.description().split("\\R")) {
+                        String trimmed = bullet.trim();
+                        if (!trimmed.isEmpty()) {
+                            sb.append("  - ").append(trimmed).append('\n');
+                        }
+                    }
+                }
+            }
+        }
+
+        if (parsed.projects() != null && !parsed.projects().isEmpty()) {
+            sb.append("\nProjects:\n");
+            for (ParsedResumeData.Project project : parsed.projects()) {
+                sb.append("- ").append(project.title() == null ? "" : project.title().trim());
+                if (project.technologies() != null && !project.technologies().isEmpty()) {
+                    sb.append(" [").append(String.join(", ", project.technologies())).append(']');
+                }
+                sb.append('\n');
+                if (project.description() != null && !project.description().isBlank()) {
+                    sb.append("  ").append(project.description().trim()).append('\n');
+                }
+            }
+        }
+
+        if (parsed.skills() != null && !parsed.skills().isEmpty()) {
+            sb.append("\nSkills: ").append(String.join(", ", parsed.skills())).append('\n');
+        }
+        if (parsed.education() != null && !parsed.education().isEmpty()) {
+            sb.append("\nEducation: ").append(String.join("; ", parsed.education())).append('\n');
+        }
+
+        String text = sb.toString().trim();
+        if (text.isBlank()) {
+            return profile.getRawText() == null ? "" : profile.getRawText().trim();
+        }
+        return text;
+    }
+
     private ParsedResumeData deserializeParsedData(String parsedDataJson) {
         if (parsedDataJson == null || parsedDataJson.isBlank()) {
             throw new IllegalArgumentException("Resume profile has no parsed data");

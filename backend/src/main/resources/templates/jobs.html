@@ -48,6 +48,8 @@
                 </div>
             </div>
             <div id="importSummary" class="text-small text-muted" style="margin-bottom: 1rem;"></div>
+            <div id="batchChips" class="origin-chips" style="margin-bottom: 1rem;"></div>
+            <div id="trackingSection" class="browse-grid" style="margin-bottom: 1rem;"></div>
             <nav id="browseBreadcrumb" class="browse-breadcrumb text-small"></nav>
             <div id="browseLocations" class="browse-grid"></div>
             <div id="browseTerms" class="browse-list hidden"></div>
@@ -72,6 +74,27 @@
                         </thead>
                         <tbody id="browseJobsBody"></tbody>
                     </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Skills demand in current hiring pool -->
+        <div class="glass-card fade-in" style="padding: 1.5rem; margin-bottom: 2rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem;">
+                <div>
+                    <h4 style="margin: 0; color: #fff;">📊 Skills demand in current hiring pool</h4>
+                    <p class="text-small text-muted" id="skillsDemandSub" style="margin: 0.25rem 0 0 0;">Ranked by how many active JDs mention each skill.</p>
+                </div>
+                <button type="button" id="btnSkillsDemand" class="btn-ghost-small">↻ Recompute</button>
+            </div>
+            <div class="skills-columns">
+                <div>
+                    <h5 class="targeting-subtitle">✅ On your resume — revise in this order</h5>
+                    <div id="skillsPresent"></div>
+                </div>
+                <div>
+                    <h5 class="targeting-subtitle">🎯 Not on resume — learn list</h5>
+                    <div id="skillsMissing"></div>
                 </div>
             </div>
         </div>
@@ -174,7 +197,10 @@
         <div id="jobsGrid" class="jobs-grid fade-in">
             <div th:each="job : ${jobs}" class="job-card glass-card" th:attr="data-platform=${job.platform}">
                 <div class="job-card-header">
-                    <span th:class="${'platform-badge platform-' + #strings.toLowerCase(job.platform)}" th:text="${job.platform}">LinkedIn</span>
+                    <span>
+                        <span th:class="${'platform-badge platform-' + #strings.toLowerCase(job.platform)}" th:text="${job.platform}">LinkedIn</span>
+                        <span th:if="${job.applied}" class="tag tag-applied" style="margin-left: 6px;">✓ Applied</span>
+                    </span>
                     <span class="job-time" th:text="${#temporals.format(job.postedAt, 'MMM dd, HH:mm')}">Time</span>
                 </div>
                 <h4 class="job-title" th:text="${job.title}">Job Title</h4>
@@ -201,7 +227,7 @@
     </main>
 
     <div id="toast-container"></div>
-    <script src="/js/app.js"></script>
-    <script src="/js/jobs.js"></script>
+    <script src="/js/app.js?v=20260922"></script>
+    <script src="/js/jobs.js?v=20260922"></script>
 </body>
 </html>

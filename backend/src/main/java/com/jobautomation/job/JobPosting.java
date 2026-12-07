@@ -9,6 +9,7 @@ import org.hibernate.annotations.CreationTimestamp;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import java.time.LocalDateTime;
 import java.util.UUID;
@@ -103,6 +104,15 @@ public class JobPosting {
     @Column(name = "search_location", length = 255)
     private String searchLocation;
 
+    @Column(name = "scrape_batch", length = 32)
+    private String scrapeBatch;
+
+    // Canonical posting identity shared by the same role across boards/batches.
+    // Matching scores the representative once and propagates to its sources.
+    @JsonIgnore
+    @Column(name = "dedupe_key", length = 600)
+    private String dedupeKey;
+
     @Column(name = "is_remote")
     @Builder.Default
     private Boolean isRemote = false;
@@ -129,4 +139,32 @@ public class JobPosting {
     @Column(name = "is_active")
     @Builder.Default
     private Boolean isActive = true;
+
+    @Column(name = "applied")
+    @Builder.Default
+    private Boolean applied = false;
+
+    @Column(name = "applied_at")
+    @JsonFormat(pattern = "yyyy-MM-dd'T'HH:mm:ss")
+    private LocalDateTime appliedAt;
+
+    @Column(name = "closed")
+    @Builder.Default
+    private Boolean closed = false;
+
+    @Column(name = "closed_at")
+    @JsonFormat(pattern = "yyyy-MM-dd'T'HH:mm:ss")
+    private LocalDateTime closedAt;
+
+    public static String dedupeKeyOf(String company, String title) {
+        String c = company == null ? "" : company.toLowerCase().replaceAll("[^a-z0-9]", "");
+        String t = title == null ? "" : title.toLowerCase().replaceAll("[^a-z0-9]", "");
+        return c + "|" + t;
+    }
+
+    @PrePersist
+    @PreUpdate
+    void syncDedupeKey() {
+        dedupeKey = dedupeKeyOf(companyName, title);
+    }
 }

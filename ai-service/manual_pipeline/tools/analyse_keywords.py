@@ -12,12 +12,18 @@ Usage:
 """
 
 import re
+import sys
+from pathlib import Path
+
 import pandas as pd
 
 # --- Config ---------------------------------------------------------------
 
 JD_CSV = "swe_jobs_india_all.csv"   # or swe_jobs_india_all.csv
-RESUME_TXT = "resume.txt"                 # plain-text export of your resume
+
+# DB is the single source of truth; the backend exports this derived profile.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import config
 
 # Vocabulary to scan for — seeded from your CandidateTargetCriteria
 # (core + secondary skills) plus common Java-backend-adjacent terms that
@@ -74,10 +80,9 @@ print("\nSaved full ranking to skill_frequency_ranking.csv")
 # --- Compare against resume (if provided) -----------------------------------
 
 try:
-    with open(RESUME_TXT, "r", encoding="utf-8") as f:
-        resume_text = f.read()
+    resume_text = config.load_candidate_text()
 
-    print(f"\n=== Comparing against {RESUME_TXT} ===")
+    print("\n=== Comparing against DB-derived resume_profile.json ===")
     resume_has = freq_df["skill"].apply(lambda s: contains_skill(resume_text, s))
     freq_df["on_resume"] = resume_has.values
 
@@ -90,7 +95,7 @@ try:
     print("\nSaved to resume_skill_gaps.csv — review before adding anything "
           "you don't actually have experience with.")
 
-except FileNotFoundError:
-    print(f"\n(No {RESUME_TXT} found — skipping resume comparison. "
-          f"Save your resume as plain text with that name and rerun to "
-          f"see gaps.)")
+except SystemExit:
+    print("\n(No DB-derived resume_profile.json found — skipping resume comparison. "
+          "Upload a resume, then POST /api/resume/sync-files and rerun to "
+          "see gaps.)")

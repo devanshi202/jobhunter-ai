@@ -34,10 +34,18 @@ public class CsvJobImportService {
 
     @Transactional
     public Map<String, Object> importCsv(String requestedPath) {
+        return importCsv(requestedPath, null);
+    }
+
+    @Transactional
+    public Map<String, Object> importCsv(String requestedPath, String requestedBatch) {
         Path csvPath = resolvePath(requestedPath);
         if (!Files.exists(csvPath)) {
             throw new IllegalArgumentException("CSV not found: " + csvPath.toAbsolutePath());
         }
+        // Batch id = explicit param > parent folder name (outputs/<batch>/file.csv)
+        // > today's date. Every row in one CSV belongs to one scrape batch.
+        String batch = resolveBatch(requestedBatch, csvPath);
 
         List<Map<String, String>> rows;
         try {
@@ -62,6 +70,7 @@ public class CsvJobImportService {
         int alreadyInDb = 0;
         int newlySaved = 0;
         int backfilled = 0;
+        int refreshedBatch = 0;
         for (Map<String, String> row : unique.values()) {
             String platform = mapPlatform(row.get("site"));
             String externalId = orDefault(row.get("id"), platform.toLowerCase() + "-" + dedupeKey(row.get("company"), row.get("title")));
@@ -69,15 +78,26 @@ public class CsvJobImportService {
             var existing = jobPostingRepository.findByPlatformAndExternalId(platform, externalId);
             if (existing.isPresent()) {
                 alreadyInDb++;
+                JobPosting job = existing.get();
+                boolean touched = false;
                 // Sync portal flag from CSV (source of truth; rows imported before V3 got DEFAULT FALSE)
-                if (isRemote != null && !isRemote.equals(existing.get().getIsRemote())) {
-                    existing.get().setIsRemote(isRemote);
-                    jobPostingRepository.save(existing.get());
+                if (isRemote != null && !isRemote.equals(job.getIsRemote())) {
+                    job.setIsRemote(isRemote);
+                    touched = true;
                     backfilled++;
+                }
+                // Re-encountered by this scrape => still live: refresh into the fresh pool.
+                if (!batch.equals(job.getScrapeBatch())) {
+                    job.setScrapeBatch(batch);
+                    touched = true;
+                    refreshedBatch++;
+                }
+                if (touched) {
+                    jobPostingRepository.save(job);
                 }
                 continue;
             }
-            JobPosting job = toJobPosting(platform, externalId, row);
+            JobPosting job = toJobPosting(platform, externalId, row, batch);
             job.setIsRemote(isRemote != null ? isRemote : false);
             jobPostingRepository.save(job);
             newlySaved++;
@@ -85,23 +105,39 @@ public class CsvJobImportService {
 
         log.info("=========================================================================");
         log.info("📊 [CSV IMPORT SUMMARY] file={}", csvPath.toAbsolutePath());
+        log.info("   Scrape batch                        : {}", batch);
         log.info("   Total rows in CSV                 : {}", totalRows);
         log.info("   Unique (company+title)            : {}", unique.size());
         log.info("   In-file duplicates skipped        : {}", inFileDupes);
         log.info("   Already in DB (platform+ext id)   : {}", alreadyInDb);
+        log.info("   Refreshed into batch {}           : {}", batch, refreshedBatch);
         log.info("   Newly saved                       : {}", newlySaved);
         log.info("=========================================================================");
 
         Map<String, Object> summary = new LinkedHashMap<>();
         summary.put("csvPath", csvPath.toAbsolutePath().toString());
+        summary.put("scrapeBatch", batch);
         summary.put("totalRows", totalRows);
         summary.put("uniqueJobs", unique.size());
         summary.put("duplicatesSkipped", inFileDupes);
         summary.put("alreadyInDb", alreadyInDb);
+        summary.put("refreshedBatch", refreshedBatch);
         summary.put("newlySaved", newlySaved);
         summary.put("backfilledIsRemote", backfilled);
-        summary.put("locations", jobPostingRepository.countBySearchLocation());
+        summary.put("locations", jobPostingRepository.countBySearchLocation(batch));
         return summary;
+    }
+
+    private String resolveBatch(String requestedBatch, Path csvPath) {
+        if (requestedBatch != null && !requestedBatch.isBlank()) {
+            return requestedBatch.trim();
+        }
+        // Convention: ai-service/manual_pipeline/outputs/<batch>/swe_jobs_scraped.csv
+        Path parent = csvPath.toAbsolutePath().getParent();
+        if (parent != null && !parent.getFileName().toString().equals("outputs")) {
+            return parent.getFileName().toString();
+        }
+        return LocalDate.now().toString();
     }
 
     private Path resolvePath(String requestedPath) {
@@ -111,10 +147,11 @@ public class CsvJobImportService {
         if (configuredCsvPath != null && !configuredCsvPath.isBlank()) {
             return Paths.get(configuredCsvPath);
         }
-        // Default: <repo>/ai-service/manual_pipeline/outputs/2026-09-17/swe_jobs_scraped.csv
+        // Default: <repo>/ai-service/manual_pipeline/outputs/2026-09-25/swe_jobs_scraped.csv
         // Backend runs from <repo>/backend, so go one level up.
+        // (Normally overridden by app.csv.path in application.yml.)
         return Paths.get(System.getProperty("user.dir"))
-                .resolve("../ai-service/manual_pipeline/outputs/2026-09-17/swe_jobs_scraped.csv")
+                .resolve("../ai-service/manual_pipeline/outputs/2026-09-25/swe_jobs_scraped.csv")
                 .normalize();
     }
 
@@ -140,7 +177,7 @@ public class CsvJobImportService {
         };
     }
 
-    private JobPosting toJobPosting(String platform, String externalId, Map<String, String> row) {
+    private JobPosting toJobPosting(String platform, String externalId, Map<String, String> row, String batch) {
         return JobPosting.builder()
                 .platform(platform)
                 .externalId(externalId)
@@ -163,6 +200,7 @@ public class CsvJobImportService {
                 .companyDescription(emptyToNull(row.get("company_description")))
                 .searchTerm(emptyToNull(row.get("search_term")))
                 .searchLocation(emptyToNull(row.get("search_location")))
+                .scrapeBatch(batch)
                 .experienceMin(2.0)
                 .experienceMax(5.0)
                 .postedAt(parsePostedAt(row.get("date_posted")))

@@ -60,14 +60,20 @@ CHANGES FROM v2:
     Fix #2), requirements-section scoping for experience extraction (v2
     Fix #3), and the min-max semantic normalization (v2 Fix #1).
 
+ROLE:
+    Validation / research harness only. Production matching + scoring runs in
+    the Java backend (JobMatchService, pgvector). This script loads the
+    DB-derived resume export so a side-by-side diff of the two matchers is
+    meaningful. It must not write scores the app consumes.
+
 Usage:
     cd ai-service
     source venv/bin/activate
-    python match_jobs_v3.py
+    python manual_pipeline/02_match_jobs.py
 
 Outputs:
-    matched_jobs_ranked_v3.csv   — all jobs, deduped, sorted by match_score
-    top_matches_v3.json          — top 25 jobs, with full detail for email writer
+    matched_jobs_ranked.csv   — all jobs, deduped, sorted by match_score
+    top_matches.json          — top 25 jobs, with full detail
 """
 
 import re
@@ -84,13 +90,13 @@ import config
 # CONFIG (Imported from config.py)
 # ---------------------------------------------------------------------------
 
-JD_CSV          = str(config.SCRAPED_JOBS_CSV) if config.SCRAPED_JOBS_CSV.exists() else "swe_jobs_india_all.csv"
+JD_CSV          = str(config.SCRAPED_JOBS_CSV)
 OUTPUT_CSV      = str(config.MATCHED_JOBS_CSV)
 OUTPUT_JSON     = str(config.TOP_MATCHES_JSON)
 EMBEDDING_MODEL = config.EMBEDDING_MODEL
 TOP_N           = config.TOP_N_MATCHES
 
-CANDIDATE_YOE   = config.CANDIDATE_YOE
+CANDIDATE_YOE   = config.load_candidate_yoe()
 WEIGHTS         = config.MATCH_WEIGHTS
 
 # Experience-gap decay: score = max(EXP_FLOOR, 1 - gap / EXP_DECAY_YEARS)
@@ -115,14 +121,15 @@ IMPORTANT_SKILLS = [
     "Spring MVC", "Spring Cloud", "JDBC", "AWS", "Azure", "Docker", "Jenkins",
     "CI/CD", "Git", "Maven", "Gradle", "Debugging", "Root Cause Analysis",
     "Performance Optimization", "Postman", "API Testing", "SOLID",
-    "Design Patterns", "Data Structures", "Algorithms", "Scrum",
+    "Design Patterns", "Data Structures", "Algorithms", "Scrum", "Oracle",
 ]
 
 SUPPORTING_SKILLS = [
     "MongoDB", "Redis", "NoSQL", "Elasticsearch", "Kafka", "RabbitMQ", "gRPC",
-    "GraphQL", "WebSocket", "Python", "JavaScript", "Node.js", "React",
+    "GraphQL", "WebSocket", "Python", "JavaScript", "Node.js", "Express", "MERN",
+    "React",
     "Angular", "GCP", "Kubernetes", "Lambda", "EC2", "S3", "RDS", "Jira",
-    "TDD", "JUnit", "Mockito", "Multithreading", "System Design",
+    "TDD", "JUnit", "Mockito", "Unit Testing", "Multithreading", "System Design",
     "Code Review", "Terraform", "GitHub Actions", "Log Analysis",
     "pgvector", "Apache Tika", "Ollama", "LLM Integration", "Semantic Search",
     "Vector Embeddings", "sentence-transformers", "Prompt Engineering",
@@ -165,10 +172,10 @@ LOCATION_OTHER_SCORE = 0.35
 # ---------------------------------------------------------------------------
 # CANDIDATE RESUME TEXT (used for embedding AND skill extraction)
 # ---------------------------------------------------------------------------
-# Keep this block in sync with the actual resume file whenever it's updated —
-# every score in this script's output is only as current as this text.
+# Not hardcoded: loaded from the DB-derived export ai-service/resume_profile.json
+# (see config.load_candidate_text). Refresh it with POST /api/resume/sync-files.
 
-CANDIDATE_RESUME_TEXT = config.CANDIDATE_RESUME_TEXT
+CANDIDATE_RESUME_TEXT = config.load_candidate_text()
 
 # ---------------------------------------------------------------------------
 # HELPERS

@@ -5,6 +5,8 @@ Easily edit your search terms, target locations, candidate profile,
 and weights here. All scripts in manual_pipeline read from this file.
 """
 
+import os
+from datetime import date
 from pathlib import Path
 import json
 
@@ -12,7 +14,10 @@ import json
 # PATHS
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).parent
-OUTPUT_DIR = BASE_DIR / "outputs" / "2026-09-17"
+# One folder per scrape run. The folder name becomes the scrape_batch that
+# CsvJobImportService reads when the CSV is imported, so keep it stable.
+SCRAPE_BATCH = os.environ.get("SCRAPE_BATCH", date.today().isoformat())
+OUTPUT_DIR = BASE_DIR / "outputs" / SCRAPE_BATCH
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Shared Data Files
@@ -23,6 +28,10 @@ RESOLVED_APPLY_CSV    = OUTPUT_DIR / "resolved_apply_links.csv"
 RESOLVED_APPLY_JSON   = OUTPUT_DIR / "resolved_apply_links.json"
 CONTACTS_CSV          = OUTPUT_DIR / "contacts_summary.csv"
 CONTACTS_JSON         = OUTPUT_DIR / "company_contacts.json"
+# Outreach queue (valid emails only) + inputs/cache for the finder pipeline
+PROSPECTS_CSV         = OUTPUT_DIR / "prospects.csv"
+OUTREACH_CSV          = OUTPUT_DIR / "outreach_queue.csv"
+PATTERN_CACHE_JSON    = OUTPUT_DIR / "pattern_cache.json"
 EMAIL_DRAFTS_JSON     = OUTPUT_DIR / "email_drafts.json"
 EMAIL_DRAFTS_MD       = OUTPUT_DIR / "email_drafts_preview.md"
 CONNECTION_NOTES_JSON = OUTPUT_DIR / "connection_notes.json"
@@ -47,19 +56,20 @@ SEARCH_TERMS = [
     "Java AI Backend",          
 ]
 
+# NOTE: "Remote" is intentionally NOT here — 01_scrape_jobs.py owns the Remote
+# bucket via its dedicated is_remote=True loop (location="India"), which tags
+# those rows search_location="Remote". Adding "Remote" below would double-cover
+# the bucket with a plain location query (overlap absorbed by job_url dedupe,
+# but wasteful + confusing counts).
 LOCATIONS = [
     "Delhi NCR, India",
     "Gurugram, India",
     "Noida, India",
-    "Bangalore, India",
-    "Hyderabad, India",
-    "Pune, India",
-    "Remote",
 ]
 
 SITES = ["linkedin", "indeed"]
 RESULTS_PER_QUERY = 15   # modest per term/loc to avoid rate limits
-HOURS_OLD = 48           # jobs posted within last 3 days
+HOURS_OLD = 72           # jobs posted within last 3 days
 
 # ---------------------------------------------------------------------------
 # 2. CANDIDATE PROFILE & TARGETS
@@ -71,57 +81,82 @@ CANDIDATE_LOCATION = "Gurugram, India"
 CANDIDATE_LINKEDIN = "https://www.linkedin.com/in/devanshi-sharma-958887192/"
 CANDIDATE_GITHUB = "https://github.com/devanshi202"
 
-CANDIDATE_RESUME_TEXT = """
-Software Engineer with 2.5+ years of experience building and maintaining
-enterprise Java backend applications in the Capital Markets domain. Skilled in
-Java, Spring Boot, Microservices, REST APIs, SQL, debugging, root cause
-analysis, and performance optimization across Agile release cycles.
-Experienced with AWS, Azure, Docker, Jenkins, PostgreSQL, and backend
-engineering practices including SOLID principles and design patterns. Extends
-this into applied AI engineering — architected a production-style LLM platform
-using Spring Boot, FastAPI, Ollama, pgvector, and sentence-transformers,
-implementing semantic matching over vector embeddings that cut manual
-screening effort by 95%. Seeking Java Backend / Software Engineer roles
-focused on scalable backend, distributed systems, and AI-integrated services.
+# Resume text is NOT stored in this file anymore.
+#
+# Single source of truth = the DB (resume_profiles). The backend exports a
+# derived copy to ai-service/resume_profile.json (and resume_experience.json)
+# whenever a resume is uploaded or POST /api/resume/sync-files is called.
+# Python tooling reads that export so it can never drift from what the Java
+# matcher scores against. The constants above are identity/outreach config only.
 
-Experience:
-- Develop and maintain enterprise Java-based backend applications for
-  Société Générale's Capital Markets platform using TCS BaNCS.
-- Investigated and resolved 80+ UAT and production-impacting application issues
-  through Java debugging, SQL-based data analysis, application log analysis,
-  and detailed root cause analysis.
-- Implemented 20+ client-driven change requests and backend product
-  enhancements across multiple release cycles, translating functional
-  requirements into reliable application changes.
-- Collaborated with business users, QA teams, and client stakeholders in
-  Agile delivery environments to analyze requirements, validate solutions,
-  and improve release quality.
-- Supported 10+ UAT and production release cycles, performing API validation
-  with Postman, troubleshooting release blockers, and contributing to
-  application stability.
-- Participated in code reviews, defect triaging, and technical solution
-  discussions to maintain code quality and reliable backend functionality.
-- Improved application performance by identifying inefficient processing
-  paths and implementing optimizations during issue resolution and feature
-  enhancements.
-- Built backend applications using Java, Spring Boot, Hibernate, Spring Security,
-  REST APIs; cloud solutions on AWS and Azure; CI/CD with Jenkins.
-- Developed backend features for catalogue management at Blinkit.
-- Built AI-powered Job Search Automation using Spring Boot, Python, PostgreSQL,
-  pgvector, Ollama; implemented semantic job matching with vector embeddings.
-- Built full-stack product review platform with Spring Boot, Angular, JWT,
-  Spring Security, Hibernate, MySQL.
+def load_candidate_profile() -> dict:
+    """Load the DB-derived profile export written by ResumeService."""
+    if not SYSTEM_RESUME_JSON.exists():
+        raise SystemExit(
+            f"Missing derived profile: {SYSTEM_RESUME_JSON}\n"
+            "Upload a resume in the app, then POST /api/resume/sync-files "
+            "to refresh the export."
+        )
+    return json.loads(SYSTEM_RESUME_JSON.read_text(encoding="utf-8"))
 
-Skills:
-Java, Spring Boot, Spring MVC, Spring Security, Microservices, REST APIs, JWT,
-Hibernate, JPA, SQL, PostgreSQL, MySQL, MongoDB, AWS, Azure, Docker, CI/CD,
-Jenkins, Git, Maven, LLM Integration, Ollama, Semantic Search, Vector
-Embeddings, sentence-transformers, pgvector, Prompt Engineering, FastAPI,
-Apache Tika, Web Scraping, SOLID Principles, Design Patterns, Data Structures
-& Algorithms, Code Review, Debugging, Root Cause Analysis, Performance
-Optimization, Python, JavaScript, React, Angular, Agile, Scrum, JIRA, API
-Testing, Postman, Log Analysis.
-"""
+
+def load_candidate_text() -> str:
+    """Rebuild the same match text shape used by ResumeService.buildMatchText."""
+    data = load_candidate_profile()
+    parts = []
+    if data.get("summary"):
+        parts.append(str(data["summary"]).strip())
+    if data.get("current_role"):
+        parts.append(f"Current role: {data['current_role']}")
+    if data.get("experience_years") is not None:
+        parts.append(f"Experience: {data['experience_years']} years")
+
+    exp = data.get("experience") or []
+    if exp:
+        lines = ["Experience:"]
+        for e in exp:
+            head = str(e.get("role") or "").strip()
+            if e.get("company"):
+                head = f"{head} at {e['company']}".strip()
+            if e.get("duration"):
+                head = f"{head} ({e['duration']})"
+            lines.append(f"- {head}")
+            for bullet in str(e.get("description") or "").splitlines():
+                if bullet.strip():
+                    lines.append(f"  - {bullet.strip()}")
+        parts.append("\n".join(lines))
+
+    projects = data.get("projects") or []
+    if projects:
+        lines = ["Projects:"]
+        for p in projects:
+            tech = ", ".join(p.get("technologies") or [])
+            line = str(p.get("title") or "").strip()
+            if tech:
+                line = f"{line} [{tech}]"
+            if p.get("description"):
+                line = f"{line}\n  {str(p['description']).strip()}"
+            lines.append(f"- {line}")
+        parts.append("\n".join(lines))
+
+    if data.get("skills"):
+        parts.append("Skills: " + ", ".join(map(str, data["skills"])))
+    if data.get("education"):
+        parts.append("Education: " + "; ".join(map(str, data["education"])))
+
+    text = "\n\n".join(p for p in parts if p).strip()
+    if not text:
+        raise SystemExit(
+            f"Derived profile {SYSTEM_RESUME_JSON} has no usable text. "
+            "Re-sync or re-upload the resume."
+        )
+    return text
+
+
+def load_candidate_yoe() -> float:
+    data = load_candidate_profile()
+    yoe = data.get("experience_years")
+    return float(yoe) if yoe is not None else CANDIDATE_YOE
 
 # ---------------------------------------------------------------------------
 # 3. MATCHING ENGINE WEIGHTS (match_job_v3 5-component scoring)

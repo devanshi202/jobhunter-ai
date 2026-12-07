@@ -27,7 +27,41 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 4000);
     }
 
-    // ---- Scraped Jobs Explorer: search_location > search_term > platform > jobs ----
+    // ---- Skills demand panel (revise-first vs learn list) ----
+    const skillsPresent = document.getElementById('skillsPresent');
+    const skillsMissing = document.getElementById('skillsMissing');
+    const skillsDemandSub = document.getElementById('skillsDemandSub');
+    const btnSkillsDemand = document.getElementById('btnSkillsDemand');
+
+    function renderSkillRows(el, rows, learn) {
+        if (!el) return;
+        const max = rows.length ? rows[0].count : 1;
+        el.innerHTML = rows.map(r => `
+            <div class="skill-row">
+                <span class="skill-name" title="${esc(r.skill)}">${esc(r.skill)}</span>
+                <div class="skill-bar${learn ? ' learn' : ''}"><div style="width: ${Math.max(2, Math.round(r.count * 100 / max))}%"></div></div>
+                <span class="skill-count">${r.count} · ${r.pct}%</span>
+            </div>`).join('');
+    }
+
+    async function loadSkillsDemand() {
+        if (!skillsPresent) return;
+        if (skillsDemandSub) skillsDemandSub.textContent = 'Scanning active JDs…';
+        try {
+            const res = await fetch('/api/jobs/browse/skills-demand');
+            if (!res.ok) throw new Error(await res.text());
+            const data = await res.json();
+            renderSkillRows(skillsPresent, data.inResume || [], false);
+            renderSkillRows(skillsMissing, data.missing || [], true);
+            if (skillsDemandSub) skillsDemandSub.textContent = `Across ${data.totalJobs} active unapplied JDs · left: revise in this order · right: learn list.`;
+        } catch (e) {
+            console.error(e);
+            if (skillsDemandSub) skillsDemandSub.textContent = 'Failed to compute skill demand.';
+        }
+    }
+
+    if (btnSkillsDemand) btnSkillsDemand.addEventListener('click', loadSkillsDemand);
+    loadSkillsDemand();
     const browseState = { location: null, term: null, platform: null };
     const browseLocations = document.getElementById('browseLocations');
     const browseTerms = document.getElementById('browseTerms');
@@ -40,8 +74,61 @@ document.addEventListener('DOMContentLoaded', () => {
     const jobsFilterCount = document.getElementById('jobsFilterCount');
     const btnRankJobs = document.getElementById('btnRankJobs');
     const rankToggle = document.getElementById('rankToggle');
+    const hideApplied = document.getElementById('hideApplied');
+    const trackingSection = document.getElementById('trackingSection');
     let currentJobs = [];
     let rankMode = false;
+    // ---- Scrape-batch pools: fresh batch vs older pools (null = all pools) ----
+    const batchChips = document.getElementById('batchChips');
+    let batchList = [];
+    let activeBatch = null;
+    try { activeBatch = sessionStorage.getItem('jobsBatch') || null; } catch (e) {}
+
+    function batchParam() {
+        return activeBatch ? '&batch=' + encodeURIComponent(activeBatch) : '';
+    }
+
+    function renderBatchChips() {
+        if (!batchChips) return;
+        if (!batchList.length) { batchChips.innerHTML = ''; return; }
+        const parts = [`<button class="chip-btn${!activeBatch ? ' active' : ''}" data-batch="">All pools</button>`];
+        batchList.forEach((b, i) => {
+            const label = (i === 0 ? '🆕 Fresh · ' : '') + b.name + ' · ' + b.count;
+            parts.push(`<button class="chip-btn${activeBatch === b.name ? ' active' : ''}" data-batch="${esc(b.name)}">${esc(label)}</button>`);
+        });
+        batchChips.innerHTML = parts.join('');
+        batchChips.querySelectorAll('.chip-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                activeBatch = btn.getAttribute('data-batch') || null;
+                try {
+                    if (activeBatch) sessionStorage.setItem('jobsBatch', activeBatch);
+                    else sessionStorage.removeItem('jobsBatch');
+                } catch (e) {}
+                renderBatchChips();
+                loadLocations();
+            });
+        });
+    }
+
+    async function loadBatches() {
+        try {
+            const res = await fetch('/api/jobs/browse/batches');
+            const rows = countRows(await res.json());
+            batchList = rows.map(r => ({ name: String(r.name), count: r.count }));
+        } catch (e) {
+            console.error(e);
+            batchList = [];
+        }
+        // Default to the fresh pool (latest batch); keep stored batch if it still exists.
+        if (!batchList.length) {
+            activeBatch = null;
+        } else if (!activeBatch || !batchList.some(b => b.name === activeBatch)) {
+            activeBatch = batchList[0].name;
+            try { sessionStorage.setItem('jobsBatch', activeBatch); } catch (e) {}
+        }
+        renderBatchChips();
+    }
+    let trackingMode = null; // null | 'applied' | 'closed'
 
     function currentResumeId() {
         const matchSel = document.getElementById('matchProfileSelect');
@@ -125,7 +212,12 @@ document.addEventListener('DOMContentLoaded', () => {
     function applyJobFilter() {
         if (!browseJobsBody) return;
         const term = jobsFilterInput ? jobsFilterInput.value : '';
-        const shown = currentJobs.filter(item => jobMatchesLocationFilter(item.job || item, term));
+        const hide = !!(hideApplied && hideApplied.checked);
+        const shown = currentJobs.filter(item => {
+            const job = item.job || item;
+            if (hide && job.applied) return false;
+            return jobMatchesLocationFilter(job, term);
+        });
         browseJobsBody.innerHTML = '';
         shown.forEach(item => {
             const job = item.job || item;
@@ -133,6 +225,20 @@ document.addEventListener('DOMContentLoaded', () => {
             const tr = document.createElement('tr');
             const shortId = job.id ? String(job.id).slice(0, 8) : '';
             const remoteBadge = job.isRemote ? ` <span class="tag tag-remote" title="Portal is_remote flag = true">🏠 Remote</span>` : '';
+            const appliedBadge = job.applied ? ` <span class="tag tag-applied" title="Applied${job.appliedAt ? ' on ' + esc(formatDate(job.appliedAt)) : ''}">✓ Applied</span>` : '';
+            const closedBadge = job.closed ? ` <span class="tag tag-closed" title="No longer accepting applications">⛔ Closed</span>` : '';
+            let actionBtns = '';
+            if (trackingMode === 'closed') {
+                actionBtns = `<button class="btn-ghost-small closed-toggle" data-job-id="${esc(job.id)}" data-closed="true">Reopen</button><br/>`
+                    + `<button class="btn-ghost-small delete-btn" data-job-id="${esc(job.id)}">Delete</button>`;
+            } else if (trackingMode === 'applied') {
+                actionBtns = `<button class="btn-ghost-small applied-toggle applied-on" data-job-id="${esc(job.id)}" data-applied="true">✓ Applied — undo</button>`;
+            } else {
+                actionBtns = job.applied
+                    ? `<button class="btn-ghost-small applied-toggle applied-on" data-job-id="${esc(job.id)}" data-applied="true">✓ Applied — undo</button><br/>`
+                    : `<button class="btn-ghost-small applied-toggle" data-job-id="${esc(job.id)}" data-applied="false">Mark applied</button><br/>`;
+                actionBtns += `<button class="btn-ghost-small closed-toggle" data-job-id="${esc(job.id)}" data-closed="false">Mark closed</button>`;
+            }
             let matchHtml = '';
             if (match) {
                 const labelClass = 'match-' + String(match.label || '').toLowerCase();
@@ -146,9 +252,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const originNote = (job.searchLocation && browseState.location === 'Remote' && job.searchLocation !== 'Remote')
                 ? `<br/><span class="text-small text-muted" title="Query that found this job">origin: ${esc(job.searchLocation)}</span>` : '';
             tr.innerHTML = `
-                <td><a href="/jobs/${esc(job.id)}" class="text-link"><strong>${esc(job.title)}</strong></a>${remoteBadge}<br/><span class="text-small text-muted">${esc(job.companyName)} · #${esc(shortId)}</span>${matchHtml}</td>
+                <td><a href="/jobs/${esc(job.id)}" class="text-link"><strong>${esc(job.title)}</strong></a>${remoteBadge}${appliedBadge}${closedBadge}<br/><span class="text-small text-muted">${esc(job.companyName)} · #${esc(shortId)}</span>${matchHtml}</td>
                 <td class="text-small">${esc(job.location)}${originNote}</td>
-                <td class="text-small">${job.jobUrl ? `<a href="${esc(job.jobUrl)}" target="_blank" class="text-link">posting ↗</a>` : ''}${job.jobUrlDirect ? `<br/><a href="${esc(job.jobUrlDirect)}" target="_blank" class="text-link">direct ↗</a>` : ''}</td>
+                <td class="text-small">${job.jobUrl ? `<a href="${esc(job.jobUrl)}" target="_blank" class="text-link">posting ↗</a>` : ''}${job.jobUrlDirect ? `<br/><a href="${esc(job.jobUrlDirect)}" target="_blank" class="text-link">direct ↗</a>` : ''}<br/>${actionBtns}</td>
                 <td class="text-small">${esc(formatDate(job.postedAt))}</td>
                 <td class="text-small">${esc(job.jobType)}${job.jobLevel ? ' · ' + esc(job.jobLevel) : ''}${job.jobFunction ? '<br/>' + esc(job.jobFunction) : ''}</td>
                 <td class="text-small">${esc(job.emails)}</td>`;
@@ -163,6 +269,73 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    if (hideApplied) {
+        hideApplied.addEventListener('change', applyJobFilter);
+    }
+
+    if (browseJobsBody) {
+        browseJobsBody.addEventListener('click', async (e) => {
+            const applyBtn = e.target.closest('.applied-toggle');
+            const closeBtn = e.target.closest('.closed-toggle');
+            const delBtn = e.target.closest('.delete-btn');
+            if (!applyBtn && !closeBtn && !delBtn) return;
+            const btn = applyBtn || closeBtn || delBtn;
+            const id = btn.getAttribute('data-job-id');
+            if (delBtn) {
+                if (!confirm('Delete this job permanently? This cannot be undone.')) return;
+                btn.disabled = true;
+                try {
+                    const res = await fetch(`/api/jobs/${id}`, { method: 'DELETE' });
+                    if (!res.ok) throw new Error(await res.text());
+                    currentJobs = currentJobs.filter(item => String((item.job || item).id) !== String(id));
+                    applyJobFilter();
+                    loadTrackingCounts();
+                    showToast('Job deleted', 'success');
+                } catch (err) {
+                    console.error(err);
+                    showToast('Delete failed: ' + err.message, 'error');
+                    btn.disabled = false;
+                }
+                return;
+            }
+            const isApply = !!applyBtn;
+            const next = (isApply ? btn.getAttribute('data-applied') : btn.getAttribute('data-closed')) !== 'true';
+            const endpoint = isApply ? 'applied' : 'closed';
+            btn.disabled = true;
+            try {
+                const res = await fetch(`/api/jobs/${id}/${endpoint}?${endpoint}=${next}`, { method: 'POST' });
+                if (!res.ok) throw new Error(await res.text());
+                const updated = await res.json();
+                if (!trackingMode && (updated.applied || updated.closed)) {
+                    // Moved out of location buckets into its tracking bucket
+                    currentJobs = currentJobs.filter(item => String((item.job || item).id) !== String(updated.id));
+                } else {
+                    currentJobs.forEach(item => {
+                        const j = item.job || item;
+                        if (String(j.id) === String(updated.id)) {
+                            j.applied = updated.applied; j.appliedAt = updated.appliedAt;
+                            j.closed = updated.closed; j.closedAt = updated.closedAt;
+                            if (trackingMode === 'applied' && !updated.applied) {
+                                currentJobs = currentJobs.filter(item => String((item.job || item).id) !== String(updated.id));
+                            }
+                            if (trackingMode === 'closed' && !updated.closed) {
+                                currentJobs = currentJobs.filter(item => String((item.job || item).id) !== String(updated.id));
+                            }
+                        }
+                    });
+                }
+                applyJobFilter();
+                loadTrackingCounts();
+                showToast(next
+                    ? (isApply ? 'Marked as applied ✓' : 'Marked as closed ⛔')
+                    : (isApply ? 'Application mark removed' : 'Reopened'), 'success');
+            } catch (err) {
+                console.error(err);
+                showToast('Failed to update: ' + err.message, 'error');
+                btn.disabled = false;
+            }
+        });
+    }
     if (jobsFilterInput) {
         jobsFilterInput.addEventListener('input', () => {
             applyJobFilter();
@@ -176,6 +349,45 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let pendingFilter = null;
 
+    async function loadTrackingCounts() {
+        if (!trackingSection) return;
+        try {
+            const res = await fetch('/api/jobs/browse/tracking-counts');
+            const c = await res.json();
+            trackingSection.innerHTML = '';
+            const defs = [
+                { mode: 'applied', icon: '✓', label: 'Applied jobs', count: c.applied || 0 },
+                { mode: 'closed', icon: '⛔', label: 'Closed — no longer accepting', count: c.closed || 0 }
+            ];
+            defs.forEach(d => {
+                const card = document.createElement('button');
+                card.className = 'browse-card';
+                card.innerHTML = `<span class="browse-card-name">${d.icon} ${esc(d.label)}</span><span class="badge-count">${d.count}</span>`;
+                card.addEventListener('click', () => loadTracking(d.mode));
+                trackingSection.appendChild(card);
+            });
+        } catch (e) { /* tracking unavailable — leave empty */ }
+    }
+
+    async function loadTracking(mode) {
+        trackingMode = mode;
+        browseState.location = null; browseState.term = null; browseState.platform = null;
+        renderBreadcrumb(); showLevel('jobs');
+        if (jobsFilterInput) jobsFilterInput.value = pendingFilter != null ? pendingFilter : '';
+        pendingFilter = null;
+        browseJobsBody.innerHTML = '<tr><td colspan="6" class="text-small text-muted">Loading…</td></tr>';
+        try {
+            const res = await fetch('/api/jobs/browse/' + mode);
+            if (!res.ok) throw new Error(await res.text());
+            currentJobs = await res.json();
+            applyJobFilter();
+        } catch (e) {
+            console.error(e);
+            currentJobs = [];
+            browseJobsBody.innerHTML = '<tr><td colspan="6" class="text-small text-muted">Failed to load.</td></tr>';
+        }
+    }
+
     async function loadJobs(location, term, platform) {
         browseState.location = location; browseState.term = term; browseState.platform = platform;
         renderBreadcrumb(); showLevel('jobs');
@@ -184,7 +396,7 @@ document.addEventListener('DOMContentLoaded', () => {
         browseJobsBody.innerHTML = '<tr><td colspan="6" class="text-small text-muted">Loading jobs…</td></tr>';
         try {
             const base = rankMode ? '/api/jobs/browse/list-ranked' : '/api/jobs/browse/list';
-            let url = base + '?searchLocation=' + encodeURIComponent(location) + '&searchTerm=' + encodeURIComponent(term) + '&platform=' + encodeURIComponent(platform);
+            let url = base + '?searchLocation=' + encodeURIComponent(location) + '&searchTerm=' + encodeURIComponent(term) + '&platform=' + encodeURIComponent(platform) + batchParam();
             const rid = currentResumeId();
             if (rankMode && rid) url += '&resumeId=' + encodeURIComponent(rid);
             const res = await fetch(url);
@@ -257,10 +469,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 location: browseState.location,
                 term: browseState.term,
                 platform: browseState.platform,
+                tracking: trackingMode,
                 filter: jobsFilterInput ? jobsFilterInput.value : '',
                 rankMode: rankMode
             }));
         } catch (e) { /* storage unavailable — ignore */ }
+        if (trackingMode) {
+            browseBreadcrumb.innerHTML = `<a href="#" data-nav="locations">Locations</a><span> › </span><span>${trackingMode === 'applied' ? '✓ Applied jobs' : '⛔ Closed jobs'}</span>`;
+            browseBreadcrumb.querySelectorAll('a').forEach(a => {
+                a.addEventListener('click', (e) => { e.preventDefault(); loadLocations(); });
+            });
+            return;
+        }
         const parts = [`<a href="#" data-nav="locations">Locations</a>`];
         if (browseState.location) parts.push(`<span> › </span><a href="#" data-nav="terms">${esc(browseState.location)}</a>`);
         if (browseState.term) parts.push(`<span> › </span><a href="#" data-nav="platforms">${esc(browseState.term)}</a>`);
@@ -287,11 +507,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function loadLocations() {
         browseState.location = null; browseState.term = null; browseState.platform = null;
+        trackingMode = null;
         renderBreadcrumb(); showLevel('locations');
+        loadTrackingCounts();
         if (!browseLocations) return;
         browseLocations.innerHTML = '<p class="text-small text-muted">Loading locations…</p>';
         try {
-            const res = await fetch('/api/jobs/browse/locations');
+            const res = await fetch('/api/jobs/browse/locations' + (activeBatch ? '?batch=' + encodeURIComponent(activeBatch) : ''));
             const data = countRows(await res.json());
             if (!data.length) {
                 browseLocations.innerHTML = '<p class="text-small text-muted">No imported jobs yet. Click "📥 Import CSV (dedupe)".</p>';
@@ -312,10 +534,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function loadTerms(location) {
         browseState.location = location; browseState.term = null; browseState.platform = null;
+        trackingMode = null;
         renderBreadcrumb(); showLevel('terms');
         browseTerms.innerHTML = '<p class="text-small text-muted">Loading search terms…</p>';
         try {
-            const res = await fetch('/api/jobs/browse/terms?searchLocation=' + encodeURIComponent(location));
+            const res = await fetch('/api/jobs/browse/terms?searchLocation=' + encodeURIComponent(location) + batchParam());
             const data = countRows(await res.json());
             browseTerms.innerHTML = '';
             data.forEach(({ name, count }) => {
@@ -332,10 +555,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function loadPlatforms(location, term) {
         browseState.location = location; browseState.term = term; browseState.platform = null;
+        trackingMode = null;
         renderBreadcrumb(); showLevel('platforms');
         browsePlatforms.innerHTML = '<p class="text-small text-muted">Loading platforms…</p>';
         try {
-            const res = await fetch('/api/jobs/browse/platforms?searchLocation=' + encodeURIComponent(location) + '&searchTerm=' + encodeURIComponent(term));
+            const res = await fetch('/api/jobs/browse/platforms?searchLocation=' + encodeURIComponent(location) + '&searchTerm=' + encodeURIComponent(term) + batchParam());
             const data = countRows(await res.json());
             browsePlatforms.innerHTML = '';
             data.forEach(({ name, count }) => {
@@ -358,8 +582,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 const res = await fetch('/api/jobs/import-csv', { method: 'POST' });
                 if (!res.ok) throw new Error(await res.text());
                 const s = await res.json();
-                if (importSummary) importSummary.textContent = `✅ ${s.uniqueJobs} unique jobs (deduped by company + title) · ${s.duplicatesSkipped} duplicates skipped · ${s.newlySaved} newly saved · ${s.alreadyInDb} already in DB${s.backfilledIsRemote ? ' · ' + s.backfilledIsRemote + ' is_remote flags backfilled' : ''} · ${s.totalRows} rows read.`;
-                showToast(`Imported ${s.newlySaved} new jobs (${s.uniqueJobs} unique)`, 'success');
+                if (importSummary) importSummary.textContent = `✅ Batch ${s.scrapeBatch}: ${s.uniqueJobs} unique jobs (deduped by company + title) · ${s.newlySaved} newly saved · ${s.refreshedBatch || 0} still-live refreshed into batch · ${s.alreadyInDb} already in DB${s.backfilledIsRemote ? ' · ' + s.backfilledIsRemote + ' is_remote flags backfilled' : ''} · ${s.totalRows} rows read.`;
+                showToast(`Imported batch ${s.scrapeBatch}: ${s.newlySaved} new + ${s.refreshedBatch || 0} refreshed`, 'success');
+                await loadBatches();
+                if (s.scrapeBatch) {
+                    activeBatch = s.scrapeBatch;
+                    try { sessionStorage.setItem('jobsBatch', activeBatch); } catch (e) {}
+                    renderBatchChips();
+                }
                 loadLocations();
             } catch (e) {
                 console.error(e);
@@ -374,20 +604,27 @@ document.addEventListener('DOMContentLoaded', () => {
     if (browseLocations) {
         let saved = null;
         try { saved = JSON.parse(sessionStorage.getItem('jobsExplorer') || 'null'); } catch (e) {}
-        if (saved && saved.platform) {
-            // Restore the exact listing we came from (job detail → Back)
-            rankMode = !!saved.rankMode;
-            if (rankToggle) rankToggle.checked = rankMode;
-            pendingFilter = saved.filter || '';
-            (async () => {
+        // Batches first (sets activeBatch → fresh pool default), then restore prior level.
+        (async () => {
+            await loadBatches();
+            if (saved && saved.tracking) {
+                rankMode = false;
+                if (rankToggle) rankToggle.checked = false;
+                pendingFilter = saved.filter || '';
+                loadTracking(saved.tracking);
+            } else if (saved && saved.platform) {
+                // Restore the exact listing we came from (job detail → Back)
+                rankMode = !!saved.rankMode;
+                if (rankToggle) rankToggle.checked = rankMode;
+                pendingFilter = saved.filter || '';
                 await loadLocations();
                 if (browseState.location !== undefined) await loadTerms(saved.location);
                 await loadPlatforms(saved.location, saved.term);
                 await loadJobs(saved.location, saved.term, saved.platform);
-            })();
-        } else {
-            loadLocations();
-        }
+            } else {
+                loadLocations();
+            }
+        })();
     }
 
     if (jobSearchForm) {
@@ -570,7 +807,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             card.innerHTML = `
                 <div class="job-card-header">
-                    <span class="platform-badge ${platformClass}">${platformName}</span>
+                    <span><span class="platform-badge ${platformClass}">${platformName}</span>${job.applied ? '<span class="tag tag-applied" style="margin-left: 6px;">✓ Applied</span>' : ''}</span>
                     <span class="job-time">${dateStr}</span>
                 </div>
                 <h4 class="job-title">${job.title || 'Job Opening'}</h4>

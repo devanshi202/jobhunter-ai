@@ -18,40 +18,17 @@ Usage:
 
 import re
 import json
+import sys
+from pathlib import Path
 
 DRAFTS_FILE = "email_drafts.json"
 
-# Same resume text used in generate_emails.py / match_jobs.py — keep this in
-# sync with whatever your actual resume currently says.
-RESUME_TEXT = """
-Software Engineer with 2.5+ years of experience developing and maintaining
-enterprise Java backend applications in the Capital Markets domain. Skilled in
-Java, Spring Boot, Microservices, SQL, REST APIs, debugging, root cause
-analysis, performance optimization, and production releases in Agile
-environments. Experienced with AWS, Azure, Docker, Jenkins, PostgreSQL, MySQL,
-and backend engineering practices including SOLID principles and design
-patterns. Currently building an AI-powered Job Search Automation platform using
-Spring Boot, Python, PostgreSQL, pgvector, Docker, and Ollama.
+# DB is the single source of truth. Read the backend-exported profile so this
+# guardrail always checks against what Java actually scored with.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import config
 
-Experience:
-- Developed and maintained enterprise Java-based backend applications for a
-  Capital Markets platform (TCS BaNCS) for Société Générale.
-- Investigated and resolved 80+ UAT and production-impacting application issues
-  through Java debugging, SQL-based data analysis, and root cause analysis.
-- Implemented 20+ client-driven change requests and backend product enhancements
-  across multiple Agile release cycles.
-- Supported 10+ UAT and production release cycles, API validation with Postman.
-- Built backend applications using Java, Spring Boot, Hibernate, Spring Security,
-  REST APIs; cloud solutions on AWS and Azure; CI/CD with Jenkins.
-- Built full-stack product review platform with Spring Boot, Angular, JWT,
-  Spring Security, Hibernate, MySQL.
-
-Skills:
-Java, Spring Boot, Microservices, REST APIs, Spring Security, Hibernate, JPA,
-SQL, PostgreSQL, MySQL, MongoDB, AWS, Azure, Docker, Jenkins, CI/CD, Git,
-Maven, Agile, Scrum, SOLID, Design Patterns, Python, JavaScript, Postman,
-Apache Tika, Ollama, pgvector.
-"""
+RESUME_TEXT = config.load_candidate_text()
 
 # Watch-list of specific technologies/version-strings worth checking for —
 # add to this as you notice new ones in drafts.

@@ -7,6 +7,7 @@ import com.jobautomation.resume.ResumeProfile;
 import com.jobautomation.resume.ResumeRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -20,15 +21,18 @@ public class JobService {
     private final JobPostingRepository jobPostingRepository;
     private final ResumeRepository resumeRepository;
     private final CandidateTargetCriteria targetCriteria;
+    private final JdbcTemplate jdbcTemplate;
     private final Map<String, JobScraper> scraperMap = new HashMap<>();
 
     public JobService(JobPostingRepository jobPostingRepository, 
                       ResumeRepository resumeRepository, 
                       CandidateTargetCriteria targetCriteria,
+                      JdbcTemplate jdbcTemplate,
                       List<JobScraper> scrapers) {
         this.jobPostingRepository = jobPostingRepository;
         this.resumeRepository = resumeRepository;
         this.targetCriteria = targetCriteria;
+        this.jdbcTemplate = jdbcTemplate;
         for (JobScraper scraper : scrapers) {
             this.scraperMap.put(scraper.getPlatformName().toLowerCase(), scraper);
         }
@@ -166,35 +170,112 @@ public class JobService {
         return jobPostingRepository.findById(id);
     }
 
+    @Transactional
+    public JobPosting setApplied(UUID id, boolean applied) {
+        JobPosting job = jobPostingRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Job not found: " + id));
+        job.setApplied(applied);
+        job.setAppliedAt(applied ? LocalDateTime.now() : null);
+        return jobPostingRepository.save(job);
+    }
+
+    @Transactional
+    public JobPosting setClosed(UUID id, boolean closed) {
+        JobPosting job = jobPostingRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Job not found: " + id));
+        job.setClosed(closed);
+        job.setClosedAt(closed ? LocalDateTime.now() : null);
+        return jobPostingRepository.save(job);
+    }
+
+    @Transactional
+    public void deleteJob(UUID id) {
+        // Child tables have no JPA entities — clear FK references in dependency order
+        jdbcTemplate.update("DELETE FROM cold_emails WHERE contact_id IN (SELECT id FROM hiring_contacts WHERE job_id = ?)", id);
+        jdbcTemplate.update("DELETE FROM cold_emails WHERE job_match_id IN (SELECT id FROM job_matches WHERE job_id = ?)", id);
+        jdbcTemplate.update("DELETE FROM hiring_contacts WHERE job_id = ?", id);
+        jdbcTemplate.update("DELETE FROM referral_outreach WHERE job_id = ?", id);
+        jdbcTemplate.update("DELETE FROM job_matches WHERE job_id = ?", id);
+        jobPostingRepository.deleteById(id);
+    }
+
+    @Transactional(readOnly = true)
+    public List<JobPosting> getAppliedJobs() {
+        return jobPostingRepository.findAppliedJobs();
+    }
+
+    @Transactional(readOnly = true)
+    public List<JobPosting> getClosedJobs() {
+        return jobPostingRepository.findClosedJobs();
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> trackingCounts() {
+        Map<String, Object> counts = new LinkedHashMap<>();
+        counts.put("applied", jobPostingRepository.countAppliedJobs());
+        counts.put("closed", jobPostingRepository.countClosedJobs());
+        return counts;
+    }
+
     // ---- CSV browse drill-down: search_location > search_term > platform > jobs ----
+    // batch = scrape pool filter (e.g. '2026-09-23'); null = all pools.
 
     @Transactional(readOnly = true)
-    public List<Map<String, Object>> browseLocations() {
-        return jobPostingRepository.countBySearchLocation();
+    public List<Map<String, Object>> scrapeBatches() {
+        return jobPostingRepository.countByScrapeBatch();
     }
 
     @Transactional(readOnly = true)
-    public List<Map<String, Object>> browseTerms(String searchLocation) {
-        if ("Remote".equals(searchLocation)) {
-            return jobPostingRepository.countBySearchTermRemote();
-        }
-        return jobPostingRepository.countBySearchTermCity(searchLocation);
+    public List<Map<String, Object>> browseLocations(String batch) {
+        return jobPostingRepository.countBySearchLocation(batch);
     }
 
     @Transactional(readOnly = true)
-    public List<Map<String, Object>> browsePlatforms(String searchLocation, String searchTerm) {
+    public List<Map<String, Object>> browseTerms(String searchLocation, String batch) {
         if ("Remote".equals(searchLocation)) {
-            return jobPostingRepository.countByPlatformRemote(searchTerm);
+            return jobPostingRepository.countBySearchTermRemote(batch);
         }
-        return jobPostingRepository.countByPlatformCity(searchLocation, searchTerm);
+        return jobPostingRepository.countBySearchTermCity(searchLocation, batch);
     }
 
     @Transactional(readOnly = true)
-    public List<JobPosting> browseJobs(String searchLocation, String searchTerm, String platform) {
+    public List<Map<String, Object>> browsePlatforms(String searchLocation, String searchTerm, String batch) {
         if ("Remote".equals(searchLocation)) {
-            return jobPostingRepository.findBrowseJobsRemote(searchTerm, platform);
+            return jobPostingRepository.countByPlatformRemote(searchTerm, batch);
         }
-        return jobPostingRepository.findBrowseJobsCity(searchLocation, searchTerm, platform);
+        return jobPostingRepository.countByPlatformCity(searchLocation, searchTerm, batch);
+    }
+
+    @Transactional(readOnly = true)
+    public List<JobPosting> browseJobs(String searchLocation, String searchTerm, String platform, String batch) {
+        if ("Remote".equals(searchLocation)) {
+            return jobPostingRepository.findBrowseJobsRemote(searchTerm, platform, batch);
+        }
+        return jobPostingRepository.findBrowseJobsCity(searchLocation, searchTerm, platform, batch);
+    }
+
+    /**
+     * Soft-archive stale unapplied jobs from older batches: hides them from all
+     * browse views (is_active=false) while keeping the rows so the
+     * platform+external_id dedupe key still blocks re-imports. Applied, closed,
+     * and anything with outreach/match children is always kept.
+     */
+    @Transactional
+    public Map<String, Object> archiveStaleBatch(String currentBatch) {
+        int archived = jdbcTemplate.update(
+                "UPDATE job_postings j SET is_active = false " +
+                "WHERE j.is_active = true AND j.scrape_batch <> ? " +
+                "AND COALESCE(j.applied, false) = false AND COALESCE(j.closed, false) = false " +
+                "AND NOT EXISTS (SELECT 1 FROM job_matches m WHERE m.job_id = j.id) " +
+                "AND NOT EXISTS (SELECT 1 FROM hiring_contacts h WHERE h.job_id = j.id) " +
+                "AND NOT EXISTS (SELECT 1 FROM referral_outreach r WHERE r.job_id = j.id)",
+                currentBatch);
+        log.info("🗄️ [ARCHIVE-STALE] batch={} archived={} (applied/closed/children kept)", currentBatch, archived);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("currentBatch", currentBatch);
+        result.put("archived", archived);
+        result.put("batches", scrapeBatches());
+        return result;
     }
 
     @Transactional
