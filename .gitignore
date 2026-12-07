@@ -6,10 +6,11 @@ backend/.gradle/
 *.war
 
 # Python
-ai-service/__pycache__/
-ai-service/*.pyc
+ai-service/**/__pycache__/
+ai-service/**/*.pyc
 ai-service/.venv/
 ai-service/venv/
+ai-service/manual_pipeline/outputs/
 
 # IDE
 .idea/

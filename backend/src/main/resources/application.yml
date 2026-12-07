@@ -45,6 +45,14 @@ app:
   ai-service:
     url: ${AI_SERVICE_URL:http://localhost:8000}
   upload-dir: ${UPLOAD_DIR:./uploads}
+  csv:
+    path: ${CSV_PATH:../ai-service/manual_pipeline/outputs/2026-09-25/swe_jobs_scraped.csv}
+  match:
+    # ANN top-K retrieved from pgvector before the weighted re-rank.
+    candidate-limit: ${MATCH_CANDIDATE_LIMIT:1000}
+    # Fixed cosine anchors -> stable 0-1 semantic scale (MiniLM ~0.25-0.75).
+    semantic-floor: ${MATCH_SEMANTIC_FLOOR:0.25}
+    semantic-ceil: ${MATCH_SEMANTIC_CEIL:0.75}
 
 logging:
   level:
